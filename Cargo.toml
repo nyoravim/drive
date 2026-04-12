@@ -7,4 +7,7 @@ edition = "2024"
 anyhow = "1.0.102"
 cpal = { version = "0.17.3", features = ["jack"] }
 ctrlc = "3.5.2"
+dear-imgui-rs = { version = "0.11.0", features = ["multi-viewport"] }
+dear-imgui-sdl3 = { version = "0.11.0", features = ["multi-viewport", "sdlrenderer3-renderer"] }
 ringbuf = "0.4.8"
+sdl3 = { version = "0.17.3", features = ["raw-window-handle"] }

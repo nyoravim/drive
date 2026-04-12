@@ -24,20 +24,41 @@ use crate::{
 struct Distortion {
     gain: f32,
     level: f32,
+    tone: f32,
+
+    x_0: f32,
+    y_0: f32,
+}
+
+fn fold_sample(sample: f32, level: f32) -> f32 {
+    let abs = sample.abs();
+    let excess = abs - level;
+
+    if excess > 0.0 {
+        (level - excess / level) * sample.signum()
+    } else {
+        sample
+    }
 }
 
 impl Distortion {
-    fn apply(&self, sample: f32) -> f32 {
-        let amplified = sample * self.gain;
+    fn high_pass(&mut self, x: f32) -> f32 {
+        let rc = 1.0 + self.tone;
+        let alpha = rc / (1.0 + rc);
+        let y = alpha * (self.y_0 + x - self.x_0);
 
-        if amplified.abs() > self.level {
-            let bound = amplified.signum() * self.level;
-            let excess = amplified - bound;
+        self.x_0 = x;
+        self.y_0 = y;
 
-            bound - excess
-        } else {
-            amplified
-        }
+        y
+    }
+
+    fn apply(&mut self, mut sample: f32) -> f32 {
+        sample *= self.gain;
+        sample = fold_sample(sample, self.level);
+        sample = self.high_pass(sample);
+
+        sample
     }
 }
 
@@ -54,6 +75,14 @@ struct Compressor {
 
     // ratio of input:output
     ratio: f32,
+
+    attack: f32,
+    decay: f32,
+
+    target_reduction: f32,
+    smoothed_reduction: f32,
+
+    sample_rate: u32,
 }
 
 fn sample_to_decibels(sample: f32) -> Option<f32> {
@@ -104,21 +133,34 @@ impl Compressor {
 
 impl Effect<f32> for Compressor {
     fn process(&mut self, input: Vec<f32>) -> Vec<f32> {
+        let dt = input.len() as f32 / self.sample_rate as f32;
+        let attack = dt * self.attack;
+        let decay = dt * self.decay;
+
         let db: Vec<_> = input
             .into_iter()
             .map(|sample| (sample, sample_to_decibels(sample)))
             .collect();
+
         let reduction = db
             .iter()
             .cloned()
             .filter_map(|(_, db)| db.map(|x| self.calculate_reduction(x)))
-            .max_by(|x, y| x.partial_cmp(y).unwrap())
-            .unwrap();
+            .max_by(|x, y| x.partial_cmp(y).expect("uncomparable number found (???)"))
+            .unwrap_or(0.0)
+            .max(0.0);
+
+        if reduction > self.target_reduction {
+            self.target_reduction = reduction;
+        }
+
+        self.smoothed_reduction += (self.target_reduction - self.smoothed_reduction) * attack;
+        self.target_reduction -= self.target_reduction * decay;
 
         db.into_iter()
             .map(|(sample, db)| {
                 db.map_or(0.0, |x| {
-                    decibels_to_amplitude(x - reduction) * sample.signum()
+                    decibels_to_amplitude(x - self.smoothed_reduction) * sample.signum()
                 })
             })
             .collect()
@@ -143,25 +185,34 @@ fn main() -> anyhow::Result<()> {
 
     let (output_sink, output_stream) = OutputSink::new(&output_device, &config)?;
 
-    let compressor = Box::new(EffectStage {
-        next: output_sink,
-        effect: Compressor {
-            threshold: -10.0,
-            smooth_width: 20.0,
-            ratio: 2.0,
-        },
-    });
-
     let gain_stage = Box::new(EffectStage {
-        next: compressor,
+        next: output_sink,
         effect: Distortion {
-            gain: 2.0,
+            gain: 5.0,
             level: 1.0,
+            tone: 0.5,
+
+            x_0: 0.0,
+            y_0: 0.0,
         },
     });
 
-    let (input_source, input_stream) =
-        InputSource::<f32>::new(&input_device, &config, 1, gain_stage)?;
+    let compressor = Box::new(EffectStage {
+        next: gain_stage,
+        effect: Compressor {
+            threshold: -5.0,
+            smooth_width: 5.0,
+            ratio: 2.5,
+            attack: 0.5,
+            decay: 0.5,
+
+            target_reduction: 0.0,
+            smoothed_reduction: 0.0,
+            sample_rate: config.sample_rate,
+        },
+    });
+
+    let (input_source, input_stream) = InputSource::new(&input_device, &config, 1, compressor)?;
 
     let running = Arc::new(AtomicBool::new(true));
     let r = running.clone();
